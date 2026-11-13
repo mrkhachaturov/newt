@@ -319,9 +319,10 @@ func ListContainers(socketPath string, enforceNetworkValidation bool) ([]Contain
 
 	// In a Swarm cluster ContainerList only returns tasks scheduled on the
 	// local daemon, so a single Newt instance sees ~1/Nth of the workload set.
-	// On manager nodes, enrich the list with cluster-wide service entries so
+	// On the leader, enrich the list with cluster-wide service entries so
 	// Pangolin's label discovery can see every stack deployed to the cluster.
-	if isSwarmManager(ctx, cli) {
+	// Other managers report local containers only; see isSwarmLeader.
+	if isSwarmLeader(ctx, cli) {
 		swarmFilter := allowedNetworkIDs
 		if !enforceNetworkValidation {
 			swarmFilter = nil

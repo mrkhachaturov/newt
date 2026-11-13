@@ -21,6 +21,37 @@ func isSwarmManager(ctx context.Context, cli *client.Client) bool {
 	return info.Info.Swarm.LocalNodeState == swarm.LocalNodeStateActive && info.Info.Swarm.ControlAvailable
 }
 
+// isSwarmLeader returns true when the connected daemon is the swarm's current
+// Raft leader. Every manager can list services cluster-wide, so on a swarm
+// with several managers each Newt would report the same services and Pangolin
+// would apply the same blueprint once per manager, concurrently. Its find-or-
+// create on (orgId, niceId) is not serialised, so those applies race into
+// duplicate resources and deadlock on targetHealthCheck. Reporting services
+// from the leader alone leaves one sender; leadership moves with Raft, so the
+// role fails over without configuration. With no quorum there is no leader
+// and nothing is reported, which is when the swarm cannot change anyway.
+func isSwarmLeader(ctx context.Context, cli *client.Client) bool {
+	info, err := cli.Info(ctx, client.InfoOptions{})
+	if err != nil {
+		logger.Debug("Docker Info call failed, assuming non-swarm: %v", err)
+		return false
+	}
+	state := info.Info.Swarm
+	if state.LocalNodeState != swarm.LocalNodeStateActive || !state.ControlAvailable {
+		return false
+	}
+	node, err := cli.NodeInspect(ctx, state.NodeID, client.NodeInspectOptions{})
+	if err != nil {
+		logger.Debug("Swarm node inspect failed, not reporting services: %v", err)
+		return false
+	}
+	return isLeaderNode(node.Node)
+}
+
+func isLeaderNode(node swarm.Node) bool {
+	return node.ManagerStatus != nil && node.ManagerStatus.Leader
+}
+
 // listSwarmServiceContainers enumerates Swarm services visible to the
 // connected manager and converts each into a synthetic Container entry.
 // ContainerList alone only returns containers on the local daemon, so on a
