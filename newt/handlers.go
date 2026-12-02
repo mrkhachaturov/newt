@@ -395,6 +395,16 @@ func (n *Newt) registerHandlers(ctx context.Context) {
 			return
 		}
 
+		// Route through the event monitor's single worker so this send can
+		// never overlap an event-driven one: Pangolin applies every
+		// container list as a blueprint without locking, and two concurrent
+		// applies duplicate newly created resources.
+		if n.dockerEventMonitor != nil {
+			logger.Debug("Queueing container list send via Docker event worker")
+			n.dockerEventMonitor.RequestSync()
+			return
+		}
+
 		containers, err := n.collectContainers()
 		if err != nil {
 			logger.Error("Failed to list containers: %v", err)

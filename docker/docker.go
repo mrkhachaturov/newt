@@ -523,6 +523,15 @@ func (em *EventMonitor) notify() {
 	}
 }
 
+// RequestSync asks the worker to list containers and send them through the
+// callback. Use it instead of a direct list+send (e.g. for the server's
+// newt/socket/fetch) so every container-list send goes through the single
+// worker and can never run concurrently with an event-driven one. Safe to
+// call before Start; the request waits in the trigger until the worker runs.
+func (em *EventMonitor) RequestSync() {
+	em.notify()
+}
+
 // runWorker is the only goroutine that lists containers and invokes the
 // callback. Previously every Docker event spawned its own list+send, so a
 // stack deploy (one service event per service plus container starts) sent
