@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/moby/moby/api/types/container"
-	"github.com/moby/moby/api/types/events"
 	"github.com/moby/moby/client"
 	"github.com/fosrl/newt/logger"
 )
@@ -359,6 +358,15 @@ func getHostContainer(dockerContext context.Context, dockerClient *client.Client
 // EventCallback defines the function signature for handling Docker events
 type EventCallback func(containers []Container)
 
+const (
+	// eventDebounceQuiet is how long the event stream must stay quiet before
+	// a burst of Docker events is turned into a single container-list send.
+	eventDebounceQuiet = 1500 * time.Millisecond
+	// eventDebounceMaxWait caps how long a continuous stream of events can
+	// postpone the send, so a long rollout still reports progress.
+	eventDebounceMaxWait = 10 * time.Second
+)
+
 // EventMonitor handles Docker event monitoring
 type EventMonitor struct {
 	client                   *client.Client
@@ -367,6 +375,14 @@ type EventMonitor struct {
 	callback                 EventCallback
 	socketPath               string
 	enforceNetworkValidation bool
+
+	// trigger is a one-slot "something changed" flag. Events only set it;
+	// a single worker (runWorker) debounces, lists containers and invokes
+	// the callback, so sends never overlap and a burst yields one send.
+	trigger     chan struct{}
+	listFn      func() ([]Container, error)
+	debounce    time.Duration
+	debounceMax time.Duration
 }
 
 // NewEventMonitor creates a new Docker event monitor
@@ -396,12 +412,20 @@ func NewEventMonitor(socketPath string, enforceNetworkValidation bool, callback 
 		callback:                 callback,
 		socketPath:               socketPath,
 		enforceNetworkValidation: enforceNetworkValidation,
+		trigger:                  make(chan struct{}, 1),
+		listFn: func() ([]Container, error) {
+			return ListContainers(socketPath, enforceNetworkValidation)
+		},
+		debounce:    eventDebounceQuiet,
+		debounceMax: eventDebounceMaxWait,
 	}, nil
 }
 
 // Start begins monitoring Docker events
 func (em *EventMonitor) Start() error {
 	logger.Debug("Starting Docker event monitoring")
+
+	go em.runWorker()
 
 	// Filter for container events we care about
 	containerFilters := make(client.Filters)
@@ -453,8 +477,8 @@ func (em *EventMonitor) consumeEvents(label string, eventFilters client.Filters)
 			case event := <-eventCh:
 				logger.Debug("Docker event received: %s %s for %s %s", event.Action, event.Type, event.Type, shortEventActorID(event.Actor.ID))
 
-				// Fetch updated container list and trigger callback
-				go em.handleEvent(event)
+				// Coalesce: the worker sends one updated list per burst.
+				em.notify()
 
 			case err := <-errCh:
 				if err != nil && err != context.Canceled {
@@ -490,19 +514,61 @@ func shortEventActorID(id string) string {
 	return id
 }
 
-// handleEvent processes a Docker event and triggers the callback with updated container list
-func (em *EventMonitor) handleEvent(event events.Message) {
-	// Add a small delay to ensure Docker has fully processed the event
-	time.Sleep(100 * time.Millisecond)
-
-	containers, err := ListContainers(em.socketPath, em.enforceNetworkValidation)
-	if err != nil {
-		logger.Error("Failed to list containers after Docker event %s: %v", event.Action, err)
-		return
+// notify marks that the container set may have changed. It never blocks:
+// if a send is already pending, the event is folded into it.
+func (em *EventMonitor) notify() {
+	select {
+	case em.trigger <- struct{}{}:
+	default:
 	}
+}
 
-	logger.Debug("Triggering callback with %d containers after Docker event %s", len(containers), event.Action)
-	em.callback(containers)
+// runWorker is the only goroutine that lists containers and invokes the
+// callback. Previously every Docker event spawned its own list+send, so a
+// stack deploy (one service event per service plus container starts) sent
+// several near-simultaneous container lists; Pangolin applies each one as a
+// blueprint without locking, and concurrent applies created duplicate
+// resources. Here a burst of any size becomes one send after the stream has
+// been quiet for em.debounce (or em.debounceMax at most), and sends are
+// strictly sequential. Events arriving during a send re-arm the trigger, so
+// no change is lost.
+func (em *EventMonitor) runWorker() {
+	for {
+		select {
+		case <-em.ctx.Done():
+			return
+		case <-em.trigger:
+		}
+
+		quiet := time.NewTimer(em.debounce)
+		deadline := time.NewTimer(em.debounceMax)
+	wait:
+		for {
+			select {
+			case <-em.ctx.Done():
+				quiet.Stop()
+				deadline.Stop()
+				return
+			case <-em.trigger:
+				quiet.Reset(em.debounce)
+			case <-quiet.C:
+				break wait
+			case <-deadline.C:
+				break wait
+			}
+		}
+		quiet.Stop()
+		deadline.Stop()
+
+		containers, err := em.listFn()
+		if err != nil {
+			logger.Error("Failed to list containers after Docker events: %v", err)
+			continue
+		}
+
+		logger.Debug("Triggering callback with %d containers after Docker events", len(containers))
+		em.callback(containers)
+	}
 }
 
 // Stop stops the event monitoring
