@@ -114,3 +114,34 @@ func TestWorkerStopsOnCancel(t *testing.T) {
 		t.Fatalf("got %d sends after cancel during debounce, want 0", got)
 	}
 }
+
+// newt/socket/fetch arrives during registration, before Start has launched
+// the worker; the request must wait in the trigger and still be served.
+func TestRequestSyncBeforeStartIsServed(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	var sends atomic.Int32
+	em := &EventMonitor{
+		ctx:         ctx,
+		cancel:      cancel,
+		trigger:     make(chan struct{}, 1),
+		debounce:    30 * time.Millisecond,
+		debounceMax: time.Second,
+		listFn:      func() ([]Container, error) { return nil, nil },
+		callback:    func([]Container) { sends.Add(1) },
+	}
+
+	em.RequestSync()
+	em.RequestSync()
+	time.Sleep(50 * time.Millisecond)
+	if got := sends.Load(); got != 0 {
+		t.Fatalf("got %d sends before the worker started, want 0", got)
+	}
+
+	go em.runWorker()
+	time.Sleep(200 * time.Millisecond)
+	if got := sends.Load(); got != 1 {
+		t.Fatalf("got %d sends after start, want 1", got)
+	}
+}

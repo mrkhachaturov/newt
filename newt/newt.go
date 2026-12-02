@@ -223,11 +223,11 @@ func (n *Newt) Start(ctx context.Context) {
 
 	n.registerHandlers(ctx)
 
-	if err := n.client.Connect(); err != nil {
-		logger.Fatal("Failed to connect to server: %v", err)
-	}
-	defer n.client.Close()
-
+	// Create the Docker event monitor before connecting: the server sends
+	// newt/socket/fetch during registration, and that handler routes through
+	// the monitor's worker, so the field must be set before any handler runs.
+	// Start (event subscription + worker) still happens after Connect; a
+	// RequestSync issued before that stays queued in the one-slot trigger.
 	if n.config.DockerSocket != "" {
 		logger.Debug("Initializing Docker event monitoring")
 		var err error
@@ -246,12 +246,20 @@ func (n *Newt) Start(ctx context.Context) {
 			})
 		if err != nil {
 			logger.Error("Failed to create Docker event monitor: %v", err)
+			n.dockerEventMonitor = nil
+		}
+	}
+
+	if err := n.client.Connect(); err != nil {
+		logger.Fatal("Failed to connect to server: %v", err)
+	}
+	defer n.client.Close()
+
+	if n.dockerEventMonitor != nil {
+		if err := n.dockerEventMonitor.Start(); err != nil {
+			logger.Error("Failed to start Docker event monitoring: %v", err)
 		} else {
-			if err := n.dockerEventMonitor.Start(); err != nil {
-				logger.Error("Failed to start Docker event monitoring: %v", err)
-			} else {
-				logger.Debug("Docker event monitoring started successfully")
-			}
+			logger.Debug("Docker event monitoring started successfully")
 		}
 	}
 
